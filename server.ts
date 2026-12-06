@@ -46,6 +46,7 @@ interface StoredJob {
 interface PendingUpload {
   id: string;
   filePath: string;
+  fileHandle: fs.promises.FileHandle;
   filename: string;
   totalSize: number;
   chunkSize: number;
@@ -56,12 +57,99 @@ interface PendingUpload {
 
 const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi', '.3gp']);
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB total via chunked upload
-const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB per chunk (well under 32 MB proxy limit)
 const MAX_RANGE_STREAM_BYTES = 4 * 1024 * 1024; // 4 MB per Range response for smooth playback
+
+function chooseChunkSize(totalSize: number): number {
+  if (totalSize <= 12 * 1024 * 1024) return 1024 * 1024; // 1 MB for small clips
+  if (totalSize <= 80 * 1024 * 1024) return 2 * 1024 * 1024; // 2 MB for medium clips
+  return 4 * 1024 * 1024; // 4 MB for large videos
+}
 
 const videos = new Map<string, StoredVideo>();
 const jobs = new Map<string, StoredJob>();
 const pendingUploads = new Map<string, PendingUpload>();
+
+function saveStoredVideo(id: string, meta: VideoMetadata, filePath: string): void {
+  const entry: StoredVideo = { meta, filePath, createdAt: Date.now() };
+  videos.set(id, entry);
+  try {
+    const metaPath = safeResolve(UPLOADS_DIR, `${id}.meta.json`);
+    fs.writeFileSync(metaPath, JSON.stringify({ meta, filePath }), 'utf8');
+  } catch {
+    // ignore disk cache write failure
+  }
+}
+
+async function getOrRecoverVideo(id: string): Promise<StoredVideo | null> {
+  if (!isValidUuid(id)) return null;
+  const cached = videos.get(id);
+  if (cached && fs.existsSync(cached.filePath)) {
+    return cached;
+  }
+
+  // 1. Check persisted .meta.json on disk
+  try {
+    const metaPath = safeResolve(UPLOADS_DIR, `${id}.meta.json`);
+    if (fs.existsSync(metaPath)) {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        meta?: VideoMetadata;
+        filePath?: string;
+      };
+      if (parsed.meta && parsed.filePath && fs.existsSync(parsed.filePath)) {
+        const recovered: StoredVideo = {
+          meta: parsed.meta,
+          filePath: parsed.filePath,
+          createdAt: Date.now(),
+        };
+        videos.set(id, recovered);
+        return recovered;
+      }
+    }
+  } catch {
+    // fall through to file scan
+  }
+
+  // 2. Check if uploaded video binary exists in UPLOADS_DIR (e.g., uploaded before server restart)
+  try {
+    const entries = fs.readdirSync(UPLOADS_DIR);
+    const match = entries.find((name) => {
+      const ext = path.extname(name).toLowerCase();
+      return name.startsWith(`${id}.`) && ALLOWED_EXTENSIONS.has(ext);
+    });
+    if (match) {
+      const filePath = safeResolve(UPLOADS_DIR, match);
+      const stat = fs.statSync(filePath);
+      if (stat.size > 0) {
+        const probe = await probeVideo(filePath);
+        const analysis = await analyzeAudioAndBeats(filePath, probe.duration, probe.hasAudio);
+        const meta: VideoMetadata = {
+          id,
+          filename: match,
+          duration: probe.duration,
+          width: probe.width,
+          height: probe.height,
+          fps: probe.fps,
+          hasAudio: probe.hasAudio,
+          detectedBpm: analysis.detectedBpm,
+          detectedBeats: analysis.detectedBeats,
+          waveform: analysis.waveform,
+          streamUrl: `/api/videos/${id}/stream`,
+        };
+        saveStoredVideo(id, meta, filePath);
+        return videos.get(id) ?? null;
+      }
+    }
+  } catch {
+    // ignore recovery failure
+  }
+
+  return null;
+}
+
+const chunkUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+});
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
@@ -101,10 +189,14 @@ function streamFileWithRange(req: Request, res: Response, filePath: string, down
   const contentType =
     ext === '.webm' ? 'video/webm' : ext === '.mov' ? 'video/quicktime' : 'video/mp4';
 
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('X-File-Size', String(fileSize));
+
   if (downloadName) {
     const cleanName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
     const mp4Name = cleanName.toLowerCase().endsWith('.mp4') ? cleanName : `${cleanName}.mp4`;
-    res.setHeader('Content-Disposition', `attachment; filename="${mp4Name}"`);
+    res.setHeader('X-Download-Filename', mp4Name);
+    res.setHeader('Content-Disposition', `inline; filename="${mp4Name}"`);
   }
 
   const range = req.headers.range;
@@ -116,10 +208,8 @@ function streamFileWithRange(req: Request, res: Response, filePath: string, down
     }
     const start = Number(match[1]);
     const requestedEnd = match[2] ? Math.min(fileSize - 1, Number(match[2])) : fileSize - 1;
-    // Cap streaming Range chunk to 4 MB so large videos never hit proxy response size limits
-    const end = downloadName
-      ? requestedEnd
-      : Math.min(requestedEnd, start + MAX_RANGE_STREAM_BYTES - 1, fileSize - 1);
+    // Always cap Range chunk to 4 MB so neither video playback nor chunked Blob downloads hit proxy limits
+    const end = Math.min(requestedEnd, start + MAX_RANGE_STREAM_BYTES - 1, fileSize - 1);
     if (start >= fileSize || start > end) {
       res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
       return;
@@ -161,6 +251,7 @@ async function startServer() {
     }
     for (const [id, p] of pendingUploads.entries()) {
       if (p.createdAt < cutoff) {
+        void p.fileHandle.close().catch(() => {});
         fs.rmSync(p.filePath, { force: true });
         pendingUploads.delete(id);
       }
@@ -209,7 +300,7 @@ async function startServer() {
           streamUrl: `/api/videos/${id}/stream`,
         };
 
-        videos.set(id, { meta, filePath: safePath, createdAt: Date.now() });
+        saveStoredVideo(id, meta, safePath);
         res.json(meta);
       } catch (err) {
         fs.rmSync(safePath, { force: true });
@@ -220,8 +311,8 @@ async function startServer() {
     });
   });
 
-  // Chunked upload step 1: initialize session (supports large videos up to 2 GB)
-  app.post('/api/videos/upload/init', (req, res) => {
+  // Chunked upload step 1: initialize session (supports large videos up to 2 GB with persistent FileHandle)
+  app.post('/api/videos/upload/init', async (req, res) => {
     const body = req.body as { filename?: unknown; totalSize?: unknown; mimeType?: unknown };
     const filename = String(body.filename ?? 'video.mp4').slice(0, 200);
     const totalSize = Number(body.totalSize ?? 0);
@@ -248,12 +339,12 @@ async function startServer() {
     const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.mp4';
     const id = crypto.randomUUID();
     const filePath = safeResolve(UPLOADS_DIR, `${id}${safeExt}`);
-    const chunkSize = DEFAULT_CHUNK_BYTES;
+    const chunkSize = chooseChunkSize(totalSize);
     const totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
 
+    let fileHandle: fs.promises.FileHandle;
     try {
-      // Create empty file placeholder
-      fs.closeSync(fs.openSync(filePath, 'w'));
+      fileHandle = await fs.promises.open(filePath, 'w+');
     } catch {
       res.status(500).json({ error: 'Не удалось подготовить место для загрузки файла.' });
       return;
@@ -262,6 +353,7 @@ async function startServer() {
     pendingUploads.set(id, {
       id,
       filePath,
+      fileHandle,
       filename,
       totalSize,
       chunkSize,
@@ -273,57 +365,68 @@ async function startServer() {
     res.json({ uploadId: id, chunkSize, totalChunks });
   });
 
-  // Chunked upload step 2: write a binary chunk at its exact byte offset (idempotent for retries)
+  // Chunked upload step 2: write a binary chunk at its exact byte offset using persistent FileHandle (safe for parallel chunks)
   app.post(
     '/api/videos/upload/chunk/:uploadId',
-    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
-    async (req, res) => {
-      const uploadId = req.params.uploadId;
-      if (!isValidUuid(uploadId)) {
-        res.status(400).json({ error: 'Некорректный ID загрузки.' });
-        return;
-      }
-
-      const session = pendingUploads.get(uploadId);
-      if (!session) {
-        res.status(404).json({ error: 'Сессия загрузки не найдена или истекла.' });
-        return;
-      }
-
-      const chunkIndex = Number(req.query.index);
-      if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
-        res.status(400).json({ error: 'Некорректный индекс части файла.' });
-        return;
-      }
-
-      const buf = req.body;
-      if (!Buffer.isBuffer(buf) || buf.length === 0) {
-        res.status(400).json({ error: 'Пустой фрагмент данных.' });
-        return;
-      }
-
-      const offset = chunkIndex * session.chunkSize;
-      if (offset + buf.length > session.totalSize + 1024) {
-        res.status(400).json({ error: 'Размер фрагмента превышает заявленный размер файла.' });
-        return;
-      }
-
-      try {
-        const fh = await fs.promises.open(session.filePath, 'r+');
-        try {
-          await fh.write(buf, 0, buf.length, offset);
-        } finally {
-          await fh.close();
+    express.raw({ type: 'application/octet-stream', limit: '8mb' }),
+    (req, res) => {
+      const handleChunkBuffer = async (buf: Buffer | undefined) => {
+        const uploadId = req.params.uploadId;
+        if (!isValidUuid(uploadId)) {
+          res.status(400).json({ error: 'Некорректный ID загрузки.' });
+          return;
         }
-        session.receivedChunks.add(chunkIndex);
-        res.json({ ok: true, receivedCount: session.receivedChunks.size });
-      } catch {
-        res.status(500).json({ error: 'Ошибка записи фрагмента на сервер.' });
+
+        const session = pendingUploads.get(uploadId);
+        if (!session) {
+          res.status(404).json({ error: 'Сессия загрузки не найдена или истекла.' });
+          return;
+        }
+
+        const chunkIndex = Number(req.query.index);
+        if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
+          res.status(400).json({ error: 'Некорректный индекс части файла.' });
+          return;
+        }
+
+        if (!Buffer.isBuffer(buf) || buf.length === 0) {
+          res.status(400).json({ error: 'Пустой фрагмент данных.' });
+          return;
+        }
+
+        const offset = chunkIndex * session.chunkSize;
+        if (offset + buf.length > session.totalSize + 1024) {
+          res.status(400).json({ error: 'Размер фрагмента превышает заявленный размер файла.' });
+          return;
+        }
+
+        try {
+          await session.fileHandle.write(buf, 0, buf.length, offset);
+          session.receivedChunks.add(chunkIndex);
+          res.json({ ok: true, receivedCount: session.receivedChunks.size });
+        } catch {
+          res.status(500).json({ error: 'Ошибка записи фрагмента на сервер.' });
+        }
+      };
+
+      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+        void handleChunkBuffer(req.body);
+        return;
       }
+
+      chunkUpload.single('chunk')(req, res, (err) => {
+        if (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Ошибка чтения фрагмента файла.',
+          });
+          return;
+        }
+        void handleChunkBuffer(req.file?.buffer);
+      });
     }
   );
 
-  // Chunked upload step 3: finalize, probe video, analyze beats
+  // Chunked upload step 3: finalize, close file handle, probe video, analyze beats
   app.post('/api/videos/upload/complete/:uploadId', async (req, res) => {
     const uploadId = req.params.uploadId;
     if (!isValidUuid(uploadId)) {
@@ -345,6 +448,11 @@ async function startServer() {
     }
 
     pendingUploads.delete(uploadId);
+    try {
+      await session.fileHandle.close();
+    } catch {
+      // ignore if already closed
+    }
 
     try {
       const probe = await probeVideo(session.filePath);
@@ -364,7 +472,7 @@ async function startServer() {
         streamUrl: `/api/videos/${session.id}/stream`,
       };
 
-      videos.set(session.id, { meta, filePath: session.filePath, createdAt: Date.now() });
+      saveStoredVideo(session.id, meta, session.filePath);
       res.json(meta);
     } catch (err) {
       fs.rmSync(session.filePath, { force: true });
@@ -375,7 +483,7 @@ async function startServer() {
   });
 
   // Chunked upload cancel / cleanup
-  app.delete('/api/videos/upload/:uploadId', (req, res) => {
+  app.delete('/api/videos/upload/:uploadId', async (req, res) => {
     const uploadId = req.params.uploadId;
     if (!isValidUuid(uploadId)) {
       res.status(400).json({ error: 'Некорректный ID загрузки.' });
@@ -383,8 +491,13 @@ async function startServer() {
     }
     const session = pendingUploads.get(uploadId);
     if (session) {
-      fs.rmSync(session.filePath, { force: true });
       pendingUploads.delete(uploadId);
+      try {
+        await session.fileHandle.close();
+      } catch {
+        // ignore
+      }
+      fs.rmSync(session.filePath, { force: true });
     }
     res.json({ ok: true });
   });
@@ -410,7 +523,7 @@ async function startServer() {
         streamUrl: `/api/videos/${demo.id}/stream`,
       };
 
-      videos.set(demo.id, { meta, filePath: demo.filePath, createdAt: Date.now() });
+      saveStoredVideo(demo.id, meta, demo.filePath);
       res.json(meta);
     } catch (err) {
       res.status(500).json({
@@ -420,13 +533,13 @@ async function startServer() {
   });
 
   // Stream uploaded source video with HTTP Range support
-  app.get('/api/videos/:id/stream', (req, res) => {
+  app.get('/api/videos/:id/stream', async (req, res) => {
     const id = req.params.id;
     if (!isValidUuid(id)) {
       res.status(400).json({ error: 'Некорректный ID видео.' });
       return;
     }
-    const stored = videos.get(id);
+    const stored = await getOrRecoverVideo(id);
     if (!stored) {
       res.status(404).json({ error: 'Видео не найдено.' });
       return;
@@ -435,7 +548,7 @@ async function startServer() {
   });
 
   // Start async FFmpeg video beat render job
-  app.post('/api/render', (req, res) => {
+  app.post('/api/render', async (req, res) => {
     const body = req.body as {
       videoId?: unknown;
       effects?: unknown;
@@ -449,7 +562,7 @@ async function startServer() {
       return;
     }
 
-    const stored = videos.get(videoId);
+    const stored = await getOrRecoverVideo(videoId);
     if (!stored || !fs.existsSync(stored.filePath)) {
       res.status(404).json({ error: 'Исходное видео не найдено. Загрузите файл заново.' });
       return;
@@ -498,6 +611,13 @@ async function startServer() {
       return;
     }
 
+    // Cancel any existing in-flight render jobs so CPU cores aren't split across old renders
+    for (const existing of jobs.values()) {
+      if (existing.status.status === 'queued' || existing.status.status === 'processing') {
+        existing.abortController.abort();
+      }
+    }
+
     const renderSegments = coalesceSegmentsForRender(transformed);
 
     const jobId = crypto.randomUUID();
@@ -507,7 +627,7 @@ async function startServer() {
     const jobStatus: RenderJobStatus = {
       jobId,
       status: 'queued',
-      progress: 0,
+      progress: 1,
       stage: 'Подготовка сегментов…',
       segmentsTotal: renderSegments.length,
       segmentsDone: 0,
@@ -553,6 +673,7 @@ async function startServer() {
         storedJob.status.progress = 100;
         storedJob.status.stage = 'Готово';
         storedJob.status.outputUrl = `/api/jobs/${jobId}/video`;
+        storedJob.status.downloadFilename = storedJob.downloadFilename;
         storedJob.status.outputDuration = result.duration;
         storedJob.status.outputSizeBytes = result.sizeBytes;
       } catch (err) {
@@ -579,9 +700,10 @@ async function startServer() {
     }
     const storedJob = jobs.get(jobId);
     if (!storedJob) {
-      res.status(404).json({ error: 'Задача рендера не найдена.' });
+      res.status(404).json({ error: 'Задача рендера не найдена или была сброшена. Запустите конвертацию ещё раз.' });
       return;
     }
+    res.setHeader('Cache-Control', 'no-store');
     res.json(storedJob.status);
   });
 

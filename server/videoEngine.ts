@@ -36,7 +36,12 @@ export function safeResolve(baseDir: string, filename: string): string {
 export function runProcess(
   bin: string,
   args: string[],
-  options?: { abortSignal?: AbortSignal; maxBufferBytes?: number }
+  options?: {
+    abortSignal?: AbortSignal;
+    maxBufferBytes?: number;
+    timeoutMs?: number;
+    onProgressTimeSec?: (encodedSec: number) => void;
+  }
 ): Promise<{ stdout: Buffer; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child: ChildProcess = spawn(bin, args, {
@@ -48,22 +53,57 @@ export function runProcess(
     let stdoutLen = 0;
     const maxBuf = options?.maxBufferBytes ?? 80 * 1024 * 1024;
     let stderrStr = '';
+    let lineRemainder = '';
+    let settled = false;
+
+    const timeoutMs = options?.timeoutMs ?? 180_000;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill('SIGKILL');
+        reject(new Error('Превышено время ожидания обработки видео. Попробуйте режим «480p Быстро» или сократите длину ролика.'));
+      }
+    }, timeoutMs);
+    timer.unref();
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      options?.abortSignal?.removeEventListener('abort', onAbort);
+    };
 
     const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       child.kill('SIGKILL');
       reject(new Error('Process cancelled'));
     };
 
     if (options?.abortSignal) {
       if (options.abortSignal.aborted) {
-        child.kill('SIGKILL');
-        reject(new Error('Process cancelled'));
+        onAbort();
         return;
       }
       options.abortSignal.addEventListener('abort', onAbort, { once: true });
     }
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (options?.onProgressTimeSec) {
+        lineRemainder += chunk.toString('utf8');
+        const lines = lineRemainder.split('\n');
+        lineRemainder = lines.pop() ?? '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('out_time_us=') || trimmed.startsWith('out_time_ms=')) {
+            const val = Number(trimmed.split('=')[1]);
+            if (Number.isFinite(val) && val >= 0) {
+              options.onProgressTimeSec(val / 1_000_000);
+            }
+          }
+        }
+        return;
+      }
+
       if (stdoutLen + chunk.length <= maxBuf) {
         stdoutChunks.push(chunk);
         stdoutLen += chunk.length;
@@ -78,12 +118,16 @@ export function runProcess(
     });
 
     child.on('error', (err) => {
-      options?.abortSignal?.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(err);
     });
 
     child.on('close', (code) => {
-      options?.abortSignal?.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (code === 0) {
         resolve({ stdout: Buffer.concat(stdoutChunks), stderr: stderrStr });
       } else {
@@ -131,7 +175,13 @@ export async function probeVideo(filePath: string): Promise<ProbeInfo> {
   }
 
   const audioStream = streams.find((s) => s.codec_type === 'audio');
-  const duration = Number(parsed.format?.duration ?? videoStream.duration ?? 0);
+  const formatDur = Number(parsed.format?.duration ?? 0);
+  const videoDur = Number(videoStream.duration ?? 0);
+  let duration = formatDur > 0 ? formatDur : videoDur;
+  if (videoDur > 0.1 && formatDur > 0.1) {
+    // Clamp to actual video stream duration so beat segments never seek past the last video frame
+    duration = Math.min(formatDur, videoDur);
+  }
   if (!Number.isFinite(duration) || duration <= 0.1) {
     throw new Error('Не удалось определить длительность видео');
   }
@@ -151,7 +201,7 @@ export async function probeVideo(filePath: string): Promise<ProbeInfo> {
   }
 
   return {
-    duration,
+    duration: Number(Math.max(0.1, duration - 0.02).toFixed(4)),
     width,
     height,
     fps: Number(fps.toFixed(2)),
@@ -161,7 +211,7 @@ export async function probeVideo(filePath: string): Promise<ProbeInfo> {
 
 /**
  * Real audio DSP beat detector + waveform extractor:
- * Decodes mono 22050Hz PCM, computes energy onset strength envelope,
+ * Decodes mono 11025Hz PCM, computes energy onset strength envelope,
  * runs tempo-weighted autocorrelation for BPM (72..176 BPM), and snaps beat
  * markers onto local transient peaks.
  */
@@ -188,9 +238,9 @@ export async function analyzeAudioAndBeats(
     return fallbackGrid(120);
   }
 
-  const sampleRate = 22050;
-  // Cap analysis at first 6 minutes to keep RAM bounded
-  const analyzeDur = Math.min(duration, 360);
+  const sampleRate = 11025;
+  // Cap analysis at first 2 minutes for near-instant post-upload completion
+  const analyzeDur = Math.min(duration, 120);
   let pcm: Buffer;
   try {
     const { stdout } = await runProcess(
@@ -211,7 +261,7 @@ export async function analyzeAudioAndBeats(
         's16le',
         'pipe:1',
       ],
-      { maxBufferBytes: 40 * 1024 * 1024 }
+      { maxBufferBytes: 16 * 1024 * 1024 }
     );
     pcm = stdout;
   } catch {
@@ -253,9 +303,9 @@ export async function analyzeAudioAndBeats(
     };
   }
 
-  // 2. Compute onset strength envelope (frame=512, hop=256 => ~86.13 Hz)
-  const hop = 256;
-  const frameSize = 512;
+  // 2. Compute onset strength envelope (frame=256, hop=128 at 11025Hz => ~86.13 Hz)
+  const hop = 128;
+  const frameSize = 256;
   const envRate = sampleRate / hop;
   const numFrames = Math.max(1, Math.floor((totalSamples - frameSize) / hop));
   const energies = new Float32Array(numFrames);
@@ -435,15 +485,15 @@ export async function generateDemoVideo(): Promise<{
     '-c:v',
     'libx264',
     '-preset',
-    'veryfast',
+    'ultrafast',
     '-crf',
-    '20',
+    '23',
     '-pix_fmt',
     'yuv420p',
     '-c:a',
     'aac',
     '-b:a',
-    '192k',
+    '128k',
     '-movflags',
     '+faststart',
     filePath,
@@ -467,7 +517,7 @@ function computeTargetDimensions(
   srcH: number,
   srcFps: number,
   quality: QualityPreset
-): { width: number; height: number; fps: number; preset: string; crf: string } {
+): { width: number; height: number; fps: number; preset: string; crf: string; needsPad: boolean } {
   const maxHeight = quality === 'fast' ? 480 : quality === 'standard' ? 720 : 1080;
   const scale = srcH > maxHeight ? maxHeight / srcH : 1;
   // Ensure even dimensions for H.264 yuv420p
@@ -479,17 +529,21 @@ function computeTargetDimensions(
     height = Math.max(128, Math.round((height * wScale) / 2) * 2);
   }
   const fps =
-    quality === 'high' ? Math.round(clamp(srcFps, 24, 60)) : Math.round(clamp(srcFps, 24, 30));
-  const preset = quality === 'fast' ? 'ultrafast' : quality === 'standard' ? 'veryfast' : 'fast';
-  const crf = quality === 'fast' ? '23' : quality === 'standard' ? '20' : '18';
+    quality === 'high' ? Math.round(clamp(srcFps, 20, 30)) : Math.round(clamp(srcFps, 20, 24));
+  // Use ultrafast across all presets for 5-7x faster CPU encoding on Cloud Run
+  const preset = 'ultrafast';
+  const crf = quality === 'fast' ? '26' : quality === 'standard' ? '25' : '23';
+  const srcAspect = srcW / Math.max(1, srcH);
+  const dstAspect = width / Math.max(1, height);
+  const needsPad = Math.abs(srcAspect - dstAspect) > 0.025;
 
-  return { width, height, fps, preset, crf };
+  return { width, height, fps, preset, crf, needsPad };
 }
 
 export interface RenderVideoOptions {
   jobId: string;
   inputPath: string;
-  meta: Pick<VideoMetadata, 'width' | 'height' | 'fps' | 'hasAudio'>;
+  meta: Pick<VideoMetadata, 'width' | 'height' | 'fps' | 'hasAudio' | 'duration'>;
   segments: RenderSegment[];
   quality: QualityPreset;
   outputPath: string;
@@ -497,13 +551,109 @@ export interface RenderVideoOptions {
   onProgress: (info: { progress: number; stage: string; segmentsDone: number }) => void;
 }
 
+interface RenderBatch {
+  mode: 'window' | 'multi';
+  segments: RenderSegment[];
+  winStart: number;
+  winEnd: number;
+  outDuration: number;
+}
+
 /**
- * Video-optimized batched FFmpeg beat renderer:
- * - Fast input keyframe seeking per segment (-ss before -i)
- * - Exact A/V sync via per-segment trim/apad matching output duration
- * - Silence inserts pure black screen (or freeze/white) + exact silent stereo audio
- * - Reverse reverses both video frames and audio cleanly with monotonic PTS reset
- * - Batched MPEG-TS chunk rendering + zero-reencode concat join (+faststart)
+ * Groups segments into optimal rendering batches:
+ * - Whenever consecutive segments span <= 36 seconds of the source video (up to 60 segments),
+ *   groups them into a Single-Input Window batch so FFmpeg decodes and scales that window ONLY ONCE!
+ * - Falls back to compact 12-segment multi-input batches only if global shuffle jumps >36s every beat.
+ */
+function buildRenderBatches(segments: RenderSegment[], maxSourceTime: number): RenderBatch[] {
+  const clamped: RenderSegment[] = segments.map((s) => {
+    const start = clamp(s.start, 0, Math.max(0, maxSourceTime - 0.04));
+    const end = clamp(Math.max(start + 0.035, s.end), start + 0.035, maxSourceTime);
+    const speed = clamp(s.speed || 1, 0.5, 2.5);
+    const duration = s.silence ? Math.max(0.035, s.duration) : Math.max(0.035, (end - start) / speed);
+    return {
+      ...s,
+      start,
+      end,
+      speed,
+      duration,
+    };
+  });
+
+  const batches: RenderBatch[] = [];
+  const MAX_WIN_SEGMENTS = 60;
+  const MAX_WIN_SPAN_SEC = 36.0;
+  const MULTI_BATCH_SIZE = 12;
+
+  let cursor = 0;
+  while (cursor < clamped.length) {
+    const winSegs: RenderSegment[] = [];
+    let minStart = Infinity;
+    let maxEnd = -Infinity;
+
+    let look = cursor;
+    while (look < clamped.length && winSegs.length < MAX_WIN_SEGMENTS) {
+      const cand = clamped[look];
+      const usesSource = !cand.silence || cand.silenceVisual === 'freeze';
+      const candStart = cand.start;
+      const candEnd = cand.silence && cand.silenceVisual === 'freeze'
+        ? Math.min(maxSourceTime, cand.start + 0.15)
+        : cand.end;
+
+      const nextMin = usesSource ? Math.min(minStart, candStart) : minStart;
+      const nextMax = usesSource ? Math.max(maxEnd, candEnd) : maxEnd;
+      const span = nextMax > nextMin ? nextMax - nextMin : 0;
+
+      // Always allow at least 1 segment (e.g. a single long coalesced segment), otherwise enforce <= 36s window span
+      if (winSegs.length > 0 && usesSource && span > MAX_WIN_SPAN_SEC) {
+        break;
+      }
+
+      winSegs.push(cand);
+      minStart = nextMin;
+      maxEnd = nextMax;
+      look++;
+    }
+
+    const remaining = clamped.length - cursor;
+    const isLongSingle = winSegs.length === 1 && winSegs[0].duration >= 1.5;
+
+    if (winSegs.length >= 3 || winSegs.length === remaining || isLongSingle) {
+      const safeStart = Number.isFinite(minStart) ? Math.max(0, minStart) : 0;
+      const safeEnd = Number.isFinite(maxEnd)
+        ? Math.min(maxSourceTime, Math.max(safeStart + 0.1, maxEnd + 0.05))
+        : 0.2;
+      const outDuration = winSegs.reduce((acc, s) => acc + s.duration, 0);
+      batches.push({
+        mode: 'window',
+        segments: winSegs,
+        winStart: safeStart,
+        winEnd: safeEnd,
+        outDuration,
+      });
+      cursor += winSegs.length;
+    } else {
+      const multiSegs = clamped.slice(cursor, cursor + MULTI_BATCH_SIZE);
+      const outDuration = multiSegs.reduce((acc, s) => acc + s.duration, 0);
+      batches.push({
+        mode: 'multi',
+        segments: multiSegs,
+        winStart: 0,
+        winEnd: 0,
+        outDuration,
+      });
+      cursor += multiSegs.length;
+    }
+  }
+
+  return batches;
+}
+
+/**
+ * Video-optimized FFmpeg beat renderer:
+ * - Single-Input Window Decoding: decodes & scales each 36s source window ONLY ONCE using fast_bilinear + split + fifo/afifo
+ * - Single-batch direct MP4 output: skips intermediate MPEG-TS concat when the entire clip fits in 1 batch
+ * - Real-time progress streaming via `-progress pipe:1 -nostats` (`out_time_us`) so UI progress updates smoothly every 300ms
  */
 export async function renderVideoBeats(options: RenderVideoOptions): Promise<{
   duration: number;
@@ -516,101 +666,220 @@ export async function renderVideoBeats(options: RenderVideoOptions): Promise<{
   }
 
   const target = computeTargetDimensions(meta.width, meta.height, meta.fps, quality);
+  const maxSourceTime = Math.max(0.1, meta.duration);
+  const batches = buildRenderBatches(segments, maxSourceTime);
+  const totalOutDuration = Math.max(
+    0.1,
+    batches.reduce((acc, b) => acc + b.outDuration, 0)
+  );
+  const singleBatchDirectMp4 = batches.length === 1;
+
   const jobWorkDir = safeResolve(RENDERS_DIR, `work_${jobId}`);
   fs.mkdirSync(jobWorkDir, { recursive: true });
 
-  const BATCH_SIZE = 16;
-  const totalBatches = Math.ceil(segments.length / BATCH_SIZE);
+  const scaleChain = target.needsPad
+    ? `fps=${target.fps},scale=${target.width}:${target.height}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${target.width}:${target.height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p`
+    : `fps=${target.fps},scale=${target.width}:${target.height}:flags=fast_bilinear,setsar=1,format=yuv420p`;
+
   const chunkFiles: string[] = [];
 
   try {
-    let segmentsDone = 0;
+    let segmentsDoneBefore = 0;
+    let durationDoneBefore = 0;
 
-    for (let b = 0; b < totalBatches; b++) {
+    for (let b = 0; b < batches.length; b++) {
       if (abortSignal?.aborted) {
         throw new Error('Рендер отменён пользователем');
       }
 
-      const batch = segments.slice(b * BATCH_SIZE, (b + 1) * BATCH_SIZE);
+      const batchObj = batches[b];
+      const batch = batchObj.segments;
+      const stageLabel =
+        batches.length === 1
+          ? `Конвертация видео (${target.width}×${target.height} @ ${target.fps}fps)…`
+          : `Конвертация блока ${b + 1} из ${batches.length} (${target.width}×${target.height})…`;
+
+      const basePct = clamp(
+        Math.round((durationDoneBefore / totalOutDuration) * 92) + 2,
+        2,
+        94
+      );
       onProgress({
-        progress: Math.min(92, Math.round((segmentsDone / segments.length) * 90) + 2),
-        stage: `Рендер блока ${b + 1} из ${totalBatches} (${target.width}×${target.height} @ ${target.fps}fps)…`,
-        segmentsDone,
+        progress: basePct,
+        stage: stageLabel,
+        segmentsDone: segmentsDoneBefore,
       });
 
       const inputArgs: string[] = [];
       const filterLines: string[] = [];
       const concatPairs: string[] = [];
-      let nextInputIndex = 0;
 
-      for (let i = 0; i < batch.length; i++) {
-        const seg = batch[i];
-        const rawDur = Math.max(0.035, seg.end - seg.start);
-        const speed = clamp(seg.speed || 1, 0.5, 2.5);
-        const outDur = Math.max(0.035, seg.duration || rawDur / speed);
-        const outDurStr = outDur.toFixed(4);
-        const vLabel = `v${i}`;
-        const aLabel = `a${i}`;
+      if (batchObj.mode === 'window') {
+        const winStart = batchObj.winStart;
+        const winEnd = batchObj.winEnd;
+        const winDur = Math.max(0.1, winEnd - winStart);
 
-        if (seg.silence) {
-          if (seg.silenceVisual === 'freeze') {
-            const idx = nextInputIndex++;
-            inputArgs.push('-ss', seg.start.toFixed(4), '-t', '0.15', '-i', inputPath);
+        const vConsumers: number[] = [];
+        const aConsumers: number[] = [];
+        for (let i = 0; i < batch.length; i++) {
+          const seg = batch[i];
+          if (!seg.silence || seg.silenceVisual === 'freeze') {
+            vConsumers.push(i);
+          }
+          if (!seg.silence && meta.hasAudio) {
+            aConsumers.push(i);
+          }
+        }
+
+        if (vConsumers.length > 0 || aConsumers.length > 0) {
+          inputArgs.push('-ss', winStart.toFixed(4), '-t', winDur.toFixed(4), '-i', inputPath);
+        }
+
+        if (vConsumers.length === 1) {
+          filterLines.push(`[0:v]${scaleChain}[vb${vConsumers[0]}]`);
+        } else if (vConsumers.length > 1) {
+          const pads = vConsumers.map((idx) => `[vb${idx}]`).join('');
+          filterLines.push(`[0:v]${scaleChain},split=${vConsumers.length}${pads}`);
+        }
+
+        if (aConsumers.length === 1) {
+          filterLines.push(
+            `[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[ab${aConsumers[0]}]`
+          );
+        } else if (aConsumers.length > 1) {
+          const pads = aConsumers.map((idx) => `[ab${idx}]`).join('');
+          filterLines.push(
+            `[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asplit=${aConsumers.length}${pads}`
+          );
+        }
+
+        for (let i = 0; i < batch.length; i++) {
+          const seg = batch[i];
+          const speed = clamp(seg.speed || 1, 0.5, 2.5);
+          const outDur = Math.max(0.035, seg.duration);
+          const outDurStr = outDur.toFixed(4);
+          const relStart = Math.max(0, seg.start - winStart);
+          const relEnd = Math.max(relStart + 0.035, seg.end - winStart);
+          const relStartStr = relStart.toFixed(4);
+          const relEndStr = relEnd.toFixed(4);
+          const vLabel = `v${i}`;
+          const aLabel = `a${i}`;
+
+          if (seg.silence) {
+            if (seg.silenceVisual === 'freeze') {
+              const freezeEndStr = Math.min(winDur, relStart + 0.12).toFixed(4);
+              filterLines.push(
+                `[vb${i}]trim=start=${relStartStr}:end=${freezeEndStr},setpts=PTS-STARTPTS,` +
+                  `tpad=stop_mode=clone:stop_duration=${outDurStr},trim=duration=${outDurStr},` +
+                  `setpts=PTS-STARTPTS,fifo[${vLabel}]`
+              );
+            } else {
+              const color = seg.silenceVisual === 'white' ? 'white' : 'black';
+              filterLines.push(
+                `color=c=${color}:s=${target.width}x${target.height}:r=${target.fps}:d=${outDurStr},` +
+                  `format=yuv420p,setsar=1,setpts=PTS-STARTPTS,fifo[${vLabel}]`
+              );
+            }
+
             filterLines.push(
-              `[${idx}:v]scale=${target.width}:${target.height}:force_original_aspect_ratio=decrease,` +
-                `pad=${target.width}:${target.height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,` +
-                `fps=${target.fps},format=yuv420p,tpad=stop_mode=clone:stop_duration=${outDurStr},` +
-                `trim=duration=${outDurStr},setpts=PTS-STARTPTS[${vLabel}]`
+              `aevalsrc=0|0:s=44100:d=${outDurStr},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,` +
+                `asetpts=PTS-STARTPTS,afifo[${aLabel}]`
+            );
+            concatPairs.push(`[${vLabel}][${aLabel}]`);
+            continue;
+          }
+
+          const revV = seg.reverse ? ',reverse,setpts=PTS-STARTPTS' : '';
+          const speedV =
+            Math.abs(speed - 1) >= 0.005 ? `,setpts=(PTS-STARTPTS)/${speed.toFixed(4)}` : '';
+
+          filterLines.push(
+            `[vb${i}]trim=start=${relStartStr}:end=${relEndStr},setpts=PTS-STARTPTS${revV}${speedV},fifo[${vLabel}]`
+          );
+
+          if (meta.hasAudio) {
+            const revA = seg.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '';
+            const speedA =
+              Math.abs(speed - 1) >= 0.005
+                ? `${buildAtempoChain(speed)},asetpts=PTS-STARTPTS`
+                : '';
+            filterLines.push(
+              `[ab${i}]atrim=start=${relStartStr}:end=${relEndStr},asetpts=PTS-STARTPTS${revA}${speedA},afifo[${aLabel}]`
             );
           } else {
-            const color = seg.silenceVisual === 'white' ? 'white' : 'black';
             filterLines.push(
-              `color=c=${color}:s=${target.width}x${target.height}:r=${target.fps}:d=${outDurStr},` +
-                `format=yuv420p,setsar=1,setpts=PTS-STARTPTS[${vLabel}]`
+              `aevalsrc=0|0:s=44100:d=${outDurStr},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,` +
+                `asetpts=PTS-STARTPTS,afifo[${aLabel}]`
             );
           }
 
-          filterLines.push(
-            `aevalsrc=0|0:s=44100:d=${outDurStr},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,` +
-              `asetpts=PTS-STARTPTS[${aLabel}]`
-          );
           concatPairs.push(`[${vLabel}][${aLabel}]`);
-          continue;
         }
+      } else {
+        // Multi-input fallback for globally scattered shuffle beats
+        let nextInputIndex = 0;
+        for (let i = 0; i < batch.length; i++) {
+          const seg = batch[i];
+          const rawDur = Math.max(0.035, seg.end - seg.start);
+          const speed = clamp(seg.speed || 1, 0.5, 2.5);
+          const outDur = Math.max(0.035, seg.duration);
+          const outDurStr = outDur.toFixed(4);
+          const vLabel = `v${i}`;
+          const aLabel = `a${i}`;
 
-        // Normal, reversed, or speed-modified video+audio beat
-        const idx = nextInputIndex++;
-        // Slight padding on input read to guarantee enough frames for reverse/speed, then exact trim
-        const readDur = rawDur + 0.04;
-        inputArgs.push('-ss', seg.start.toFixed(4), '-t', readDur.toFixed(4), '-i', inputPath);
+          if (seg.silence) {
+            if (seg.silenceVisual === 'freeze') {
+              const idx = nextInputIndex++;
+              inputArgs.push('-ss', seg.start.toFixed(4), '-t', '0.15', '-i', inputPath);
+              filterLines.push(
+                `[${idx}:v]${scaleChain},tpad=stop_mode=clone:stop_duration=${outDurStr},` +
+                  `trim=duration=${outDurStr},setpts=PTS-STARTPTS,fifo[${vLabel}]`
+              );
+            } else {
+              const color = seg.silenceVisual === 'white' ? 'white' : 'black';
+              filterLines.push(
+                `color=c=${color}:s=${target.width}x${target.height}:r=${target.fps}:d=${outDurStr},` +
+                  `format=yuv420p,setsar=1,setpts=PTS-STARTPTS,fifo[${vLabel}]`
+              );
+            }
+            filterLines.push(
+              `aevalsrc=0|0:s=44100:d=${outDurStr},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,` +
+                `asetpts=PTS-STARTPTS,afifo[${aLabel}]`
+            );
+            concatPairs.push(`[${vLabel}][${aLabel}]`);
+            continue;
+          }
 
-        const speedV = Math.abs(speed - 1) >= 0.005 ? `,setpts=(PTS-STARTPTS)/${speed.toFixed(4)}` : '';
-        const revV = seg.reverse ? ',reverse,setpts=PTS-STARTPTS' : '';
+          const idx = nextInputIndex++;
+          const readDur = rawDur + 0.04;
+          inputArgs.push('-ss', seg.start.toFixed(4), '-t', readDur.toFixed(4), '-i', inputPath);
 
-        filterLines.push(
-          `[${idx}:v]trim=duration=${rawDur.toFixed(4)},setpts=PTS-STARTPTS,` +
-            `scale=${target.width}:${target.height}:force_original_aspect_ratio=decrease,` +
-            `pad=${target.width}:${target.height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,` +
-            `fps=${target.fps},format=yuv420p${revV}${speedV},` +
-            `tpad=stop_mode=clone:stop_duration=0.1,trim=duration=${outDurStr},setpts=PTS-STARTPTS[${vLabel}]`
-        );
-
-        if (meta.hasAudio) {
-          const revA = seg.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '';
-          const speedA = buildAtempoChain(speed);
+          const revV = seg.reverse ? ',reverse,setpts=PTS-STARTPTS' : '';
+          const speedV =
+            Math.abs(speed - 1) >= 0.005 ? `,setpts=(PTS-STARTPTS)/${speed.toFixed(4)}` : '';
           filterLines.push(
-            `[${idx}:a]atrim=duration=${rawDur.toFixed(4)},asetpts=PTS-STARTPTS,` +
-              `aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo${revA}${speedA},` +
-              `apad=whole_dur=${outDurStr},atrim=0:${outDurStr},asetpts=PTS-STARTPTS[${aLabel}]`
+            `[${idx}:v]trim=duration=${rawDur.toFixed(4)},setpts=PTS-STARTPTS,${scaleChain}${revV}${speedV},fifo[${vLabel}]`
           );
-        } else {
-          filterLines.push(
-            `aevalsrc=0|0:s=44100:d=${outDurStr},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,` +
-              `asetpts=PTS-STARTPTS[${aLabel}]`
-          );
+
+          if (meta.hasAudio) {
+            const revA = seg.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '';
+            const speedA =
+              Math.abs(speed - 1) >= 0.005
+                ? `${buildAtempoChain(speed)},asetpts=PTS-STARTPTS`
+                : '';
+            filterLines.push(
+              `[${idx}:a]atrim=duration=${rawDur.toFixed(4)},asetpts=PTS-STARTPTS,` +
+                `aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo${revA}${speedA},afifo[${aLabel}]`
+            );
+          } else {
+            filterLines.push(
+              `aevalsrc=0|0:s=44100:d=${outDurStr},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,` +
+                `asetpts=PTS-STARTPTS,afifo[${aLabel}]`
+            );
+          }
+
+          concatPairs.push(`[${vLabel}][${aLabel}]`);
         }
-
-        concatPairs.push(`[${vLabel}][${aLabel}]`);
       }
 
       if (batch.length === 1) {
@@ -623,8 +892,17 @@ export async function renderVideoBeats(options: RenderVideoOptions): Promise<{
       const filterScriptPath = safeResolve(jobWorkDir, `filter_${b}.txt`);
       fs.writeFileSync(filterScriptPath, filterLines.join(';\n'), 'utf8');
 
-      const chunkPath = safeResolve(jobWorkDir, `chunk_${String(b).padStart(4, '0')}.ts`);
-      chunkFiles.push(chunkPath);
+      const outTarget = singleBatchDirectMp4
+        ? outputPath
+        : safeResolve(jobWorkDir, `chunk_${String(b).padStart(4, '0')}.ts`);
+
+      if (!singleBatchDirectMp4) {
+        chunkFiles.push(outTarget);
+      }
+
+      const formatArgs = singleBatchDirectMp4
+        ? ['-movflags', '+faststart', '-f', 'mp4', outTarget]
+        : ['-f', 'mpegts', outTarget];
 
       await runProcess(
         'ffmpeg',
@@ -632,6 +910,9 @@ export async function renderVideoBeats(options: RenderVideoOptions): Promise<{
           '-y',
           '-v',
           'error',
+          '-progress',
+          'pipe:1',
+          '-nostats',
           ...inputArgs,
           '-filter_complex_script',
           filterScriptPath,
@@ -656,61 +937,80 @@ export async function renderVideoBeats(options: RenderVideoOptions): Promise<{
           '-c:a',
           'aac',
           '-b:a',
-          '192k',
+          '128k',
           '-ar',
           '44100',
           '-ac',
           '2',
+          ...formatArgs,
+        ],
+        {
+          abortSignal,
+          onProgressTimeSec: (encodedSec) => {
+            const clampedBatchSec = clamp(encodedSec, 0, batchObj.outDuration);
+            const overallSec = durationDoneBefore + clampedBatchSec;
+            const ratio = clamp(overallSec / totalOutDuration, 0, 1);
+            const maxPct = singleBatchDirectMp4 ? 98 : 94;
+            const livePct = clamp(Math.round(ratio * (maxPct - 2)) + 2, 2, maxPct);
+            const approxSegsDone = Math.min(
+              segments.length,
+              segmentsDoneBefore +
+                Math.round((clampedBatchSec / Math.max(0.05, batchObj.outDuration)) * batch.length)
+            );
+            onProgress({
+              progress: livePct,
+              stage: stageLabel,
+              segmentsDone: approxSegsDone,
+            });
+          },
+        }
+      );
+
+      segmentsDoneBefore += batch.length;
+      durationDoneBefore += batchObj.outDuration;
+    }
+
+    if (!singleBatchDirectMp4) {
+      // Final instant stream-copy concatenation into faststart MP4
+      onProgress({
+        progress: 96,
+        stage: 'Финальная сборка MP4 без перекодирования…',
+        segmentsDone: segments.length,
+      });
+
+      const concatListPath = safeResolve(jobWorkDir, 'concat_list.txt');
+      const concatContent = chunkFiles
+        .map((fp) => `file '${fp.replace(/'/g, "'\\''")}'`)
+        .join('\n');
+      fs.writeFileSync(concatListPath, concatContent, 'utf8');
+
+      await runProcess(
+        'ffmpeg',
+        [
+          '-y',
+          '-v',
+          'error',
           '-f',
-          'mpegts',
-          chunkPath,
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          concatListPath,
+          '-c',
+          'copy',
+          '-bsf:a',
+          'aac_adtstoasc',
+          '-movflags',
+          '+faststart',
+          '-f',
+          'mp4',
+          outputPath,
         ],
         { abortSignal }
       );
-
-      segmentsDone += batch.length;
     }
 
-    // Final instant stream-copy concatenation into faststart MP4
-    onProgress({
-      progress: 95,
-      stage: 'Финальная сборка MP4 без перекодирования…',
-      segmentsDone: segments.length,
-    });
-
-    const concatListPath = safeResolve(jobWorkDir, 'concat_list.txt');
-    const concatContent = chunkFiles
-      .map((fp) => `file '${fp.replace(/'/g, "'\\''")}'`)
-      .join('\n');
-    fs.writeFileSync(concatListPath, concatContent, 'utf8');
-
-    await runProcess(
-      'ffmpeg',
-      [
-        '-y',
-        '-v',
-        'error',
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
-        concatListPath,
-        '-c',
-        'copy',
-        '-bsf:a',
-        'aac_adtstoasc',
-        '-movflags',
-        '+faststart',
-        '-f',
-        'mp4',
-        outputPath,
-      ],
-      { abortSignal }
-    );
-
     const stats = fs.statSync(outputPath);
-    const outProbe = await probeVideo(outputPath);
 
     onProgress({
       progress: 100,
@@ -719,7 +1019,7 @@ export async function renderVideoBeats(options: RenderVideoOptions): Promise<{
     });
 
     return {
-      duration: outProbe.duration,
+      duration: Number(totalOutDuration.toFixed(2)),
       sizeBytes: stats.size,
     };
   } finally {

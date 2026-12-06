@@ -20,13 +20,96 @@ import { VideoStage, type StageMode } from './components/VideoStage.tsx';
 
 type NavTab = 'studio' | 'presets' | 'json';
 
-function triggerMp4Download(outputUrl: string) {
+const DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB Range chunks
+const PARALLEL_WORKERS = 4; // 4 concurrent HTTP workers
+
+async function downloadMp4ViaBlob(
+  outputUrl: string,
+  filename: string,
+  totalSizeHint: number | undefined,
+  onProgress: (percent: number) => void
+): Promise<void> {
+  const safeName = filename.toLowerCase().endsWith('.mp4') ? filename : `${filename}.mp4`;
+
+  // Fetch chunk 0 first to confirm exact total file size
+  const firstEnd =
+    totalSizeHint && totalSizeHint > 0
+      ? Math.min(totalSizeHint - 1, DOWNLOAD_CHUNK_BYTES - 1)
+      : DOWNLOAD_CHUNK_BYTES - 1;
+
+  const firstRes = await fetch(outputUrl, {
+    method: 'GET',
+    credentials: 'include',
+    headers: { Range: `bytes=0-${firstEnd}` },
+  });
+
+  if (!firstRes.ok && firstRes.status !== 206) {
+    throw new Error(`Ошибка скачивания видео (HTTP ${firstRes.status}).`);
+  }
+
+  const firstCt = (firstRes.headers.get('content-type') || '').toLowerCase();
+  if (firstCt.includes('text/html')) {
+    throw new Error('Вместо видео получен HTML-ответ. Попробуйте обновить страницу.');
+  }
+
+  let totalSize = totalSizeHint && totalSizeHint > 0 ? totalSizeHint : 0;
+  const contentRange = firstRes.headers.get('content-range');
+  if (contentRange) {
+    const m = /bytes\s+\d+-\d+\/(\d+)/i.exec(contentRange);
+    if (m) totalSize = Number(m[1]);
+  } else if (totalSize === 0) {
+    const lenHeader = Number(firstRes.headers.get('content-length') || 0);
+    if (lenHeader > 0) totalSize = lenHeader;
+  }
+
+  const firstBuf = await firstRes.arrayBuffer();
+  const totalChunks =
+    totalSize > 0 ? Math.max(1, Math.ceil(totalSize / DOWNLOAD_CHUNK_BYTES)) : 1;
+  const orderedParts = new Array<ArrayBuffer>(totalChunks);
+  orderedParts[0] = firstBuf;
+
+  let downloadedBytes = firstBuf.byteLength;
+  if (totalSize > 0) {
+    onProgress(Math.min(100, Math.round((downloadedBytes / totalSize) * 100)));
+  }
+
+  if (firstRes.status !== 200 && totalChunks > 1 && totalSize > firstBuf.byteLength) {
+    let nextChunkIdx = 1;
+    const workerCount = Math.min(PARALLEL_WORKERS, totalChunks - 1);
+
+    const runDownloadWorker = async () => {
+      while (nextChunkIdx < totalChunks) {
+        const idx = nextChunkIdx++;
+        const start = idx * DOWNLOAD_CHUNK_BYTES;
+        const end = Math.min(totalSize - 1, start + DOWNLOAD_CHUNK_BYTES - 1);
+
+        const res = await fetch(outputUrl, {
+          method: 'GET',
+          credentials: 'include',
+          headers: { Range: `bytes=${start}-${end}` },
+        });
+        if (!res.ok && res.status !== 206) {
+          throw new Error(`Ошибка скачивания части ${idx + 1} (HTTP ${res.status}).`);
+        }
+        const buf = await res.arrayBuffer();
+        orderedParts[idx] = buf;
+        downloadedBytes += buf.byteLength;
+        onProgress(Math.min(100, Math.round((downloadedBytes / totalSize) * 100)));
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runDownloadWorker()));
+  }
+
+  const blob = new Blob(orderedParts, { type: 'video/mp4' });
+  const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
-  link.href = `${outputUrl}?download=1`;
-  link.download = '';
+  link.href = blobUrl;
+  link.download = safeName;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
 }
 
 interface UploadProgressState {
@@ -66,6 +149,7 @@ export default function App() {
   const [dragActive, setDragActive] = useState(false);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const activeUploadIdRef = useRef<string | null>(null);
+  const localBlobUrlRef = useRef<string | null>(null);
 
   const [effects, setEffects] = useState<BeatEffect[]>(() => [createDefaultEffect('swap')]);
   const [grid, setGrid] = useState<BeatGridConfig>({
@@ -88,6 +172,8 @@ export default function App() {
 
   const [renderJob, setRenderJob] = useState<RenderJobStatus | null>(null);
   const [renderedSignature, setRenderedSignature] = useState<string>('');
+  const [isDownloadingMp4, setIsDownloadingMp4] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState(0);
   const autoDownloadPendingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -116,15 +202,27 @@ export default function App() {
     [originalSegments, effects]
   );
 
-  const initVideoState = useCallback((meta: VideoMetadata) => {
-    setVideo(meta);
+  const initVideoState = useCallback((meta: VideoMetadata, localPreviewFile?: File) => {
+    if (localBlobUrlRef.current) {
+      URL.revokeObjectURL(localBlobUrlRef.current);
+      localBlobUrlRef.current = null;
+    }
+    let streamUrl = meta.streamUrl;
+    if (localPreviewFile) {
+      // Use direct in-memory Blob URL for instant zero-network playback & scrubbing in the browser
+      const localUrl = URL.createObjectURL(localPreviewFile);
+      localBlobUrlRef.current = localUrl;
+      streamUrl = localUrl;
+    }
+
+    setVideo({ ...meta, streamUrl });
     setGrid({
       mode: 'auto',
       bpm: Number(meta.detectedBpm.toFixed(1)),
       offsetSec: 0,
       subdivision: 1,
       trimStartSec: 0,
-      trimEndSec: Number(meta.duration.toFixed(2)),
+      trimEndSec: Math.max(0.1, Math.floor(meta.duration * 100) / 100),
     });
     setRenderJob(null);
     setRenderedSignature('');
@@ -166,6 +264,7 @@ export default function App() {
         // Step 1: Initialize chunked upload session
         const initRes = await fetch('/api/videos/upload/init', {
           method: 'POST',
+          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             filename: file.name,
@@ -187,52 +286,79 @@ export default function App() {
         activeUploadIdRef.current = uploadId;
         const { chunkSize, totalChunks } = initData;
 
-        // Step 2: Upload file in 4 MB chunks with automatic retries
+        // Step 2: Upload chunks in parallel across 4 concurrent workers
+        let nextIndex = 0;
         let uploadedBytes = 0;
-        for (let index = 0; index < totalChunks; index++) {
-          if (abortController.signal.aborted) {
-            throw new DOMException('Aborted', 'AbortError');
-          }
-          const start = index * chunkSize;
-          const end = Math.min(file.size, start + chunkSize);
-          const slice = file.slice(start, end);
+        const workerCount = Math.min(PARALLEL_WORKERS, totalChunks);
 
-          let chunkUploaded = false;
-          let lastErr: unknown = null;
-          for (let attempt = 0; attempt < 3 && !chunkUploaded; attempt++) {
+        const runUploadWorker = async () => {
+          while (nextIndex < totalChunks) {
+            if (abortController.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            const index = nextIndex++;
+            const start = index * chunkSize;
+            const end = Math.min(file.size, start + chunkSize);
+            const byteLen = end - start;
+
+            let chunkArrayBuffer: ArrayBuffer;
             try {
-              const chunkRes = await fetch(`/api/videos/upload/chunk/${uploadId}?index=${index}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: slice,
-                signal: abortController.signal,
-              });
-              const chunkData = await safeParseJson<{ ok?: boolean }>(chunkRes);
-              if (!chunkRes.ok) {
-                throw new Error(chunkData.error || `Ошибка загрузки фрагмента ${index + 1}.`);
-              }
-              chunkUploaded = true;
-            } catch (err) {
-              if (abortController.signal.aborted) throw err;
-              lastErr = err;
-              if (attempt < 2) {
-                await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+              chunkArrayBuffer = await file.slice(start, end).arrayBuffer();
+            } catch {
+              throw new Error(
+                'Не удалось прочитать файл с устройства. Выберите локальный видеофайл из памяти телефона.'
+              );
+            }
+
+            const memBlob = new Blob([chunkArrayBuffer], { type: 'application/octet-stream' });
+
+            let chunkUploaded = false;
+            let lastErr: unknown = null;
+            for (let attempt = 0; attempt < 4 && !chunkUploaded; attempt++) {
+              try {
+                const form = new FormData();
+                form.append('chunk', memBlob, `chunk_${index}.bin`);
+
+                const chunkRes = await fetch(
+                  `/api/videos/upload/chunk/${uploadId}?index=${index}`,
+                  {
+                    method: 'POST',
+                    credentials: 'include',
+                    body: form,
+                    signal: abortController.signal,
+                  }
+                );
+                const chunkData = await safeParseJson<{ ok?: boolean }>(chunkRes);
+                if (!chunkRes.ok) {
+                  throw new Error(chunkData.error || `Ошибка загрузки части ${index + 1}.`);
+                }
+                chunkUploaded = true;
+              } catch (err) {
+                if (abortController.signal.aborted) throw err;
+                lastErr = err;
+                if (attempt < 3) {
+                  await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+                }
               }
             }
-          }
 
-          if (!chunkUploaded) {
-            throw lastErr instanceof Error ? lastErr : new Error('Сбой сети при загрузке файла.');
-          }
+            if (!chunkUploaded) {
+              throw lastErr instanceof Error
+                ? lastErr
+                : new Error('Сбой сети при передаче фрагмента видео.');
+            }
 
-          uploadedBytes = end;
-          setUploadProgress({
-            loadedBytes: uploadedBytes,
-            totalBytes: file.size,
-            percent: Math.min(99, Math.round((uploadedBytes / Math.max(1, file.size)) * 100)),
-            phase: 'uploading',
-          });
-        }
+            uploadedBytes = Math.min(file.size, uploadedBytes + byteLen);
+            setUploadProgress({
+              loadedBytes: uploadedBytes,
+              totalBytes: file.size,
+              percent: Math.min(99, Math.round((uploadedBytes / Math.max(1, file.size)) * 100)),
+              phase: 'uploading',
+            });
+          }
+        };
+
+        await Promise.all(Array.from({ length: workerCount }, () => runUploadWorker()));
 
         // Step 3: Finalize & analyze beats
         setUploadProgress({
@@ -244,6 +370,7 @@ export default function App() {
 
         const completeRes = await fetch(`/api/videos/upload/complete/${uploadId}`, {
           method: 'POST',
+          credentials: 'include',
           signal: abortController.signal,
         });
         const meta = await safeParseJson<VideoMetadata>(completeRes);
@@ -252,16 +379,24 @@ export default function App() {
         }
 
         activeUploadIdRef.current = null;
-        initVideoState(meta);
+        initVideoState(meta, file);
       } catch (err) {
         if (uploadId) {
-          void fetch(`/api/videos/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
+          void fetch(`/api/videos/upload/${uploadId}`, {
+            method: 'DELETE',
+            credentials: 'include',
+          }).catch(() => {});
         }
         activeUploadIdRef.current = null;
         if (err instanceof DOMException && err.name === 'AbortError') {
           setUploadError(null);
         } else {
-          setUploadError(err instanceof Error ? err.message : 'Ошибка загрузки файла.');
+          const msg = err instanceof Error ? err.message : 'Ошибка загрузки файла.';
+          setUploadError(
+            msg === 'Failed to fetch'
+              ? 'Сбой соединения при загрузке. Проверьте интернет или выберите видео снова.'
+              : msg
+          );
         }
       } finally {
         setUploading(false);
@@ -288,51 +423,139 @@ export default function App() {
     }
   }, [initVideoState]);
 
-  // Poll FFmpeg MP4 conversion status and auto-download MP4 when done
+  const handleDownloadReadyMp4 = useCallback(
+    async (jobToDownload?: RenderJobStatus | null) => {
+      const targetJob = jobToDownload ?? renderJob;
+      if (!targetJob?.outputUrl || isDownloadingMp4) return;
+
+      const fallbackBase =
+        video?.filename.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_') || 'video';
+      const filename = targetJob.downloadFilename || `${fallbackBase}_beatmachine.mp4`;
+
+      setIsDownloadingMp4(true);
+      setDownloadProgress(1);
+      setUploadError(null);
+      try {
+        await downloadMp4ViaBlob(
+          targetJob.outputUrl,
+          filename,
+          targetJob.outputSizeBytes,
+          (pct) => setDownloadProgress(pct)
+        );
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : 'Не удалось сохранить MP4.');
+      } finally {
+        setIsDownloadingMp4(false);
+        setDownloadProgress(0);
+      }
+    },
+    [renderJob, isDownloadingMp4, video?.filename]
+  );
+
+  // Poll FFmpeg MP4 conversion status sequentially and auto-download MP4 via Blob when done
   useEffect(() => {
     if (!renderJob || (renderJob.status !== 'queued' && renderJob.status !== 'processing')) {
       if (pollTimerRef.current !== null) {
-        window.clearInterval(pollTimerRef.current);
+        window.clearTimeout(pollTimerRef.current);
         pollTimerRef.current = null;
       }
       return;
     }
 
+    let cancelled = false;
     const jobId = renderJob.jobId;
-    pollTimerRef.current = window.setInterval(async () => {
+    let consecutiveFailures = 0;
+
+    const pollOnce = async () => {
+      if (cancelled) return;
       try {
-        const res = await fetch(`/api/jobs/${jobId}`);
-        if (!res.ok) return;
-        const nextStatus = (await res.json()) as RenderJobStatus;
-        setRenderJob(nextStatus);
-        if (nextStatus.status === 'done' && nextStatus.outputUrl) {
-          setStageMode('rendered');
-          if (autoDownloadPendingRef.current) {
+        const res = await fetch(`/api/jobs/${jobId}?t=${Date.now()}`, {
+          method: 'GET',
+          credentials: 'include',
+          cache: 'no-store',
+        });
+
+        if (cancelled) return;
+
+        if (!res.ok) {
+          if (res.status === 404 || res.status === 400) {
+            const errData = await safeParseJson<{ error?: string }>(res);
+            const errMsg =
+              errData.error || 'Задача конвертации была прервана. Запустите конвертацию ещё раз.';
             autoDownloadPendingRef.current = false;
-            triggerMp4Download(nextStatus.outputUrl);
+            setUploadError(errMsg);
+            setRenderJob((prev) =>
+              prev ? { ...prev, status: 'error', stage: 'Ошибка', error: errMsg } : null
+            );
+            return;
+          }
+          consecutiveFailures++;
+          if (consecutiveFailures >= 6) {
+            const errMsg = 'Потеряна связь с сервером во время конвертации. Попробуйте ещё раз.';
+            autoDownloadPendingRef.current = false;
+            setUploadError(errMsg);
+            setRenderJob((prev) =>
+              prev ? { ...prev, status: 'error', stage: 'Ошибка', error: errMsg } : null
+            );
+            return;
+          }
+        } else {
+          consecutiveFailures = 0;
+          const nextStatus = (await res.json()) as RenderJobStatus;
+          if (cancelled) return;
+          setRenderJob(nextStatus);
+
+          if (nextStatus.status === 'done' && nextStatus.outputUrl) {
+            setStageMode('rendered');
+            if (autoDownloadPendingRef.current) {
+              autoDownloadPendingRef.current = false;
+              void handleDownloadReadyMp4(nextStatus);
+            }
+            return;
+          }
+
+          if (nextStatus.status === 'error') {
+            autoDownloadPendingRef.current = false;
+            setUploadError(nextStatus.error || 'Ошибка конвертации видео.');
+            return;
+          }
+
+          if (nextStatus.status === 'cancelled') {
+            autoDownloadPendingRef.current = false;
+            return;
           }
         }
       } catch {
-        // transient network hiccup
+        consecutiveFailures++;
+        if (consecutiveFailures >= 8 && !cancelled) {
+          const errMsg = 'Сбой сети при ожидании конвертации. Проверьте подключение.';
+          autoDownloadPendingRef.current = false;
+          setUploadError(errMsg);
+          setRenderJob((prev) =>
+            prev ? { ...prev, status: 'error', stage: 'Ошибка', error: errMsg } : null
+          );
+          return;
+        }
       }
-    }, 650);
+
+      if (!cancelled) {
+        pollTimerRef.current = window.setTimeout(pollOnce, 450);
+      }
+    };
+
+    pollTimerRef.current = window.setTimeout(pollOnce, 350);
 
     return () => {
+      cancelled = true;
       if (pollTimerRef.current !== null) {
-        window.clearInterval(pollTimerRef.current);
+        window.clearTimeout(pollTimerRef.current);
         pollTimerRef.current = null;
       }
     };
-  }, [renderJob?.jobId, renderJob?.status]);
+  }, [renderJob?.jobId, renderJob?.status, handleDownloadReadyMp4]);
 
-  const handleConvertAndDownload = useCallback(async () => {
+  const startConversionJob = useCallback(async () => {
     if (!video || transformedSegments.length === 0) return;
-
-    // If an up-to-date MP4 already exists for these exact settings, download immediately!
-    if (isRenderCurrent && renderJob?.outputUrl) {
-      triggerMp4Download(renderJob.outputUrl);
-      return;
-    }
 
     setActiveTab('studio');
     setUploadError(null);
@@ -368,7 +591,18 @@ export default function App() {
         error: err instanceof Error ? err.message : 'Ошибка конвертации.',
       });
     }
-  }, [video, effects, grid, quality, transformedSegments.length, isRenderCurrent, renderJob, currentSignature]);
+  }, [video, effects, grid, quality, transformedSegments.length, currentSignature]);
+
+  const handleConvertAndDownload = useCallback(async () => {
+    if (!video || transformedSegments.length === 0) return;
+
+    if (isRenderCurrent && renderJob?.outputUrl) {
+      void handleDownloadReadyMp4(renderJob);
+      return;
+    }
+
+    await startConversionJob();
+  }, [video, transformedSegments.length, isRenderCurrent, renderJob, handleDownloadReadyMp4, startConversionJob]);
 
   const handleCancelRender = useCallback(async () => {
     autoDownloadPendingRef.current = false;
@@ -460,7 +694,7 @@ export default function App() {
             {video ? (
               <button
                 type="button"
-                disabled={isRendering || transformedSegments.length === 0}
+                disabled={isRendering || isDownloadingMp4 || transformedSegments.length === 0}
                 onClick={handleConvertAndDownload}
                 className={`min-h-[40px] inline-flex items-center gap-1.5 px-3.5 sm:px-4 text-xs font-semibold rounded-xl text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:bg-[#2A2F3A] disabled:text-[#6E7787] disabled:cursor-not-allowed ${
                   isRenderCurrent
@@ -469,7 +703,11 @@ export default function App() {
                 }`}
               >
                 <Download className="w-3.5 h-3.5" />
-                {isRendering ? `${renderJob?.progress ?? 0}%` : 'Скачать MP4'}
+                {isRendering
+                  ? `${renderJob?.progress ?? 0}%`
+                  : isDownloadingMp4
+                    ? `${downloadProgress}%`
+                    : 'Скачать MP4'}
               </button>
             ) : (
               <button
@@ -705,6 +943,9 @@ export default function App() {
                   onModeChange={setStageMode}
                   transformedSegments={transformedSegments}
                   renderJob={renderJob}
+                  isDownloadingMp4={isDownloadingMp4}
+                  downloadProgress={downloadProgress}
+                  onDownloadMp4={() => void handleDownloadReadyMp4(renderJob)}
                   onCancelRender={handleCancelRender}
                   activePreviewIndex={activePreviewIndex}
                   onActivePreviewIndexChange={setActivePreviewIndex}
@@ -724,7 +965,11 @@ export default function App() {
                   renderJob={renderJob}
                   isRenderCurrent={isRenderCurrent}
                   canRender={transformedSegments.length > 0}
+                  isDownloadingMp4={isDownloadingMp4}
+                  downloadProgress={downloadProgress}
                   onConvertAndDownload={handleConvertAndDownload}
+                  onDownloadMp4={() => void handleDownloadReadyMp4(renderJob)}
+                  onForceReconvert={() => void startConversionJob()}
                   onCancelRender={handleCancelRender}
                 />
               </div>

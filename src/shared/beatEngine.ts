@@ -174,6 +174,7 @@ export interface RenderJobStatus {
   segmentsTotal: number;
   segmentsDone: number;
   outputUrl?: string;
+  downloadFilename?: string;
   outputDuration?: number;
   outputSizeBytes?: number;
   error?: string;
@@ -293,8 +294,8 @@ export function buildBeatTimestamps(
     subdivided = rawBeats;
   }
 
-  // Filter to trim range and ensure clean start/end anchors
-  const inRange = subdivided.filter((t) => t > trimStart + 0.04 && t < trimEnd - 0.04);
+  // Filter to trim range and avoid tiny tail stub segments (<0.16s) near the end of the video
+  const inRange = subdivided.filter((t) => t > trimStart + 0.05 && t < trimEnd - 0.16);
   return [trimStart, ...inRange, trimEnd];
 }
 

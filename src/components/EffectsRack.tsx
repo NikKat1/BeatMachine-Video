@@ -36,7 +36,11 @@ interface EffectsRackProps {
   renderJob: RenderJobStatus | null;
   isRenderCurrent: boolean;
   canRender: boolean;
+  isDownloadingMp4: boolean;
+  downloadProgress: number;
   onConvertAndDownload: () => void;
+  onDownloadMp4: () => void;
+  onForceReconvert: () => void;
   onCancelRender: () => void;
 }
 
@@ -93,7 +97,11 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   renderJob,
   isRenderCurrent,
   canRender,
+  isDownloadingMp4,
+  downloadProgress,
   onConvertAndDownload,
+  onDownloadMp4,
+  onForceReconvert,
   onCancelRender,
 }) => {
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -675,15 +683,17 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 
           {isRendering && renderJob ? (
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="flex items-center gap-2 text-white font-medium">
-                  <Loader2 className="w-4 h-4 animate-spin text-[#F95738]" />
-                  Конвертация в MP4… {renderJob.progress}%
+              <div className="flex items-center justify-between text-xs gap-2">
+                <span className="flex items-center gap-2 text-white font-medium truncate">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#F95738] shrink-0" />
+                  <span className="truncate">
+                    {renderJob.stage || 'Конвертация в MP4…'} ({renderJob.progress}%)
+                  </span>
                 </span>
                 <button
                   type="button"
                   onClick={onCancelRender}
-                  className="px-2.5 py-1 text-xs text-[#9BA4B5] hover:text-white bg-white/10 rounded-lg cursor-pointer"
+                  className="px-2.5 py-1 text-xs text-[#9BA4B5] hover:text-white bg-white/10 rounded-lg cursor-pointer shrink-0"
                 >
                   Отмена
                 </button>
@@ -697,17 +707,28 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             </div>
           ) : readyToDownload && renderJob?.outputUrl ? (
             <div className="space-y-2">
-              <a
-                href={`${renderJob.outputUrl}?download=1`}
-                download
-                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white transition-colors"
-              >
-                <Download className="w-4 h-4" />
-                Скачать готовый MP4 ({formatBytes(renderJob.outputSizeBytes)})
-              </a>
               <button
                 type="button"
-                onClick={onConvertAndDownload}
+                disabled={isDownloadingMp4}
+                onClick={onDownloadMp4}
+                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white transition-colors cursor-pointer"
+              >
+                {isDownloadingMp4 ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Сохранение MP4… {downloadProgress}%
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-4 h-4" />
+                    Скачать готовый MP4 ({formatBytes(renderJob.outputSizeBytes)})
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={isDownloadingMp4}
+                onClick={onForceReconvert}
                 className="w-full min-h-[40px] text-xs font-medium text-[#8B93A3] hover:text-white transition-colors cursor-pointer"
               >
                 Переконвертировать заново
@@ -716,7 +737,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
           ) : (
             <button
               type="button"
-              disabled={!canRender}
+              disabled={!canRender || isDownloadingMp4}
               onClick={onConvertAndDownload}
               className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold rounded-xl bg-[#F95738] hover:bg-[#ff6a4d] disabled:bg-[#2A2F3A] disabled:text-[#6E7787] text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
             >

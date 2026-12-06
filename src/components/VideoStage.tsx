@@ -24,6 +24,9 @@ interface VideoStageProps {
   onModeChange: (mode: StageMode) => void;
   transformedSegments: BeatSegment[];
   renderJob: RenderJobStatus | null;
+  isDownloadingMp4: boolean;
+  downloadProgress: number;
+  onDownloadMp4: () => void;
   onCancelRender: () => void;
   activePreviewIndex: number;
   onActivePreviewIndexChange: (index: number) => void;
@@ -52,6 +55,9 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   onModeChange,
   transformedSegments,
   renderJob,
+  isDownloadingMp4,
+  downloadProgress,
+  onDownloadMp4,
   onCancelRender,
   activePreviewIndex,
   onActivePreviewIndexChange,
@@ -447,7 +453,9 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             <div className="flex items-center justify-between gap-3 mb-2">
               <div className="flex items-center gap-2 text-xs font-medium text-white truncate">
                 <Loader2 className="w-4 h-4 animate-spin text-[#F95738] shrink-0" />
-                <span className="truncate">Конвертация в MP4… {renderJob.progress}%</span>
+                <span className="truncate">
+                  {renderJob.stage || 'Конвертация в MP4…'} ({renderJob.progress}%)
+                </span>
               </div>
               <button
                 type="button"
@@ -520,16 +528,26 @@ export const VideoStage: React.FC<VideoStageProps> = ({
           </div>
         </div>
 
-        {/* Direct MP4 Download Button when Ready */}
+        {/* Direct MP4 Download Button when Ready (Uses chunked Blob download, never navigates iframe) */}
         {hasRenderedVideo && renderJob?.outputUrl ? (
-          <a
-            href={`${renderJob.outputUrl}?download=1`}
-            download
-            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 text-xs font-semibold rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white transition-colors whitespace-nowrap shrink-0"
+          <button
+            type="button"
+            disabled={isDownloadingMp4}
+            onClick={onDownloadMp4}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 text-xs font-semibold rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Download className="w-4 h-4" />
-            <span>MP4 {formatBytes(renderJob.outputSizeBytes)}</span>
-          </a>
+            {isDownloadingMp4 ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>{downloadProgress}%</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                <span>MP4 {formatBytes(renderJob.outputSizeBytes)}</span>
+              </>
+            )}
+          </button>
         ) : renderJob?.status === 'error' ? (
           <span className="text-xs text-[#F87171] truncate max-w-[160px]" title={renderJob.error}>
             Ошибка рендера
