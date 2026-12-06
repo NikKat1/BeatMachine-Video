@@ -1,0 +1,6 @@
+{
+  "name": "BeatMachine Video",
+  "description": "Процедурный видео-ремиксер на базе beat-machine: нарезка, ревёрс, обмен, чёрный экран на тишине, повтор, перемешивание и ремаппинг видео по битам.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
